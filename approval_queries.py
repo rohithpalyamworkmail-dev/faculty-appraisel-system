@@ -37,7 +37,7 @@ def fetch_records(table, department, mode, limit=500):
     else: return []
     return query.order("id", desc=True).limit(limit).execute().data or []
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def fetch_record(table, department, record_id):
     response = get_supabase().table(table).select("*").eq("department", department).eq("id", record_id).limit(1).execute()
     return response.data[0] if response.data else None
