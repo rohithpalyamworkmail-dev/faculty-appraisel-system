@@ -1,4 +1,5 @@
 import streamlit as st
+from concurrent.futures import ThreadPoolExecutor
 from supabase_client import get_supabase
 
 @st.cache_data(ttl=15, show_spinner=False)
@@ -14,6 +15,15 @@ def count_records(table, department, mode):
     else: return 0
     return int(query.execute().count or 0)
 
+@st.cache_data(ttl=15, show_spinner=False)
+def count_records_batch(items):
+    items = tuple(items)
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+        return list(pool.map(lambda item: count_records(*item), items))
+
+
 @st.cache_data(ttl=10, show_spinner=False)
 def fetch_records(table, department, mode, limit=500):
     query = get_supabase().table(table).select("id,faculty_id,faculty_name,hod_approval,admin_approval").eq("department", department)
@@ -27,6 +37,7 @@ def fetch_records(table, department, mode, limit=500):
     else: return []
     return query.order("id", desc=True).limit(limit).execute().data or []
 
+@st.cache_data(ttl=10, show_spinner=False)
 def fetch_record(table, department, record_id):
     response = get_supabase().table(table).select("*").eq("department", department).eq("id", record_id).limit(1).execute()
     return response.data[0] if response.data else None
@@ -44,4 +55,6 @@ def update_admin_record(table, department, record_id, new_status):
 
 def clear_approval_cache():
     count_records.clear()
+    count_records_batch.clear()
     fetch_records.clear()
+    fetch_record.clear()
