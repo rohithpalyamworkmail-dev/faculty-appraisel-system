@@ -1,0 +1,31 @@
+LIGHT = {
+    "background": "#F7F8FA",
+    "surface": "#FFFFFF",
+    "surface_alt": "#F0F2F5",
+    "sidebar": "#101B2D",
+    "text": "#172033",
+    "muted": "#64748B",
+    "border": "#E2E8F0",
+    "primary": "#17365D",
+    "accent": "#0F766E",
+    "gold": "#B08D57",
+    "success": "#15803D",
+    "warning": "#B45309",
+    "danger": "#B91C1C",
+}
+
+DARK = {
+    "background": "#0B1220",
+    "surface": "#121D2E",
+    "surface_alt": "#1A273A",
+    "sidebar": "#080F1C",
+    "text": "#F1F5F9",
+    "muted": "#A7B4C7",
+    "border": "#2B3A50",
+    "primary": "#8FB3DA",
+    "accent": "#5CC3B4",
+    "gold": "#D6B779",
+    "success": "#4ADE80",
+    "warning": "#FBBF24",
+    "danger": "#F87171",
+}
