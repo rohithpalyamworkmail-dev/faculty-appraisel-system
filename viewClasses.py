@@ -7,6 +7,7 @@ from global_fields import tables
 from faculty_config import categories
 from streamlit_extras.metric_cards import style_metric_cards
 from database import get_rows, get_one, insert_row, update_rows, decode_bytea
+from approval_queries import count_records, fetch_records, fetch_record, update_hod_record, update_admin_record, clear_approval_cache
 
 def _frame(table, department_name, columns="*", filters=None, order_by=None, descending=False):
     final = {"department": department_name}
@@ -355,62 +356,49 @@ class settings:
         return st.session_state.get("settings_department", "")
 
     def get_status_summary(self, category, status):
-        rows = []
-        for activity in categories.get(category, []):
-            table = self.resolve_table(activity); count = 0
-            if table:
-                try:
-                    data = get_rows(table, {"department": self.current_department}, "hod_approval,admin_approval")
-                    if status == "UN KNOWN": count = sum(1 for r in data if r.get("hod_approval") == "UN KNOWN" and r.get("admin_approval") == "UN KNOWN")
-                    else: count = sum(1 for r in data if r.get("hod_approval") == status)
-                except Exception: count = 0
-            rows.append({"Tables": activity, f"{status} Count": int(count)})
+        mode = "hod_pending" if status == "UN KNOWN" else "hod_denied"
+        rows = [{"Tables": activity, f"{status} Count": count_records(table, self.current_department, mode) if (table := self.resolve_table(activity)) else 0} for activity in categories.get(category, [])]
         return pd.DataFrame(rows)
 
     def get_records_by_status(self, table, status):
         try:
-            rows = get_rows(table, {"department": self.current_department}, "id,faculty_id,faculty_name,hod_approval,admin_approval", order_by="id", descending=True)
-            if status == "UN KNOWN": rows = [r for r in rows if r.get("hod_approval") == "UN KNOWN" and r.get("admin_approval") == "UN KNOWN"]
-            else: rows = [r for r in rows if r.get("hod_approval") == status]
-            return pd.DataFrame([{"record_id": r.get("id"), "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
-        except Exception as e: st.error(f"Unable to fetch {table} records: {e}"); return pd.DataFrame()
+            mode = "hod_pending" if status == "UN KNOWN" else "hod_denied"
+            rows = fetch_records(table, self.current_department, mode)
+            return pd.DataFrame([{"record_id": r["id"], "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
+        except Exception as e:
+            st.error(f"Unable to fetch {table} records: {e}")
+            return pd.DataFrame()
 
     def get_approved_pending_summary(self, category):
-        rows = []
-        for activity in categories.get(category, []):
-            table = self.resolve_table(activity); count = 0
-            if table:
-                try:
-                    data = get_rows(table, {"department": self.current_department}, "hod_approval,admin_approval")
-                    count = sum(1 for r in data if r.get("hod_approval") == "APPROVED" and r.get("admin_approval") == "UN KNOWN")
-                except Exception: count = 0
-            rows.append({"Tables": activity, "Approved Count": int(count)})
+        rows = [{"Tables": activity, "Approved Count": count_records(table, self.current_department, "hod_approved_pending") if (table := self.resolve_table(activity)) else 0} for activity in categories.get(category, [])]
         return pd.DataFrame(rows)
 
     def get_approved_pending_records(self, table):
         try:
-            rows = get_rows(table, {"department": self.current_department}, "id,faculty_id,faculty_name,hod_approval,admin_approval", order_by="id", descending=True)
-            rows = [r for r in rows if r.get("hod_approval") == "APPROVED" and r.get("admin_approval") == "UN KNOWN"]
-            return pd.DataFrame([{"record_id": r.get("id"), "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
-        except Exception as e: st.error(f"Unable to fetch {table} approved records: {e}"); return pd.DataFrame()
+            rows = fetch_records(table, self.current_department, "hod_approved_pending")
+            return pd.DataFrame([{"record_id": r["id"], "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
+        except Exception as e:
+            st.error(f"Unable to fetch {table} approved records: {e}")
+            return pd.DataFrame()
 
     def get_record(self, table, record_id, department_name=None):
         try:
-            row = get_one(table, {"department": department_name or self.current_department, "id": record_id})
+            row = fetch_record(table, department_name or self.current_department, record_id)
             if not row: return {}
-            result = dict(row); result["record_id"] = result.pop("id", record_id); result.pop("department", None); return result
-        except Exception as e: st.error(f"Unable to fetch record: {e}"); return {}
+            result = dict(row); result["record_id"] = result.pop("id", record_id); result.pop("department", None)
+            return result
+        except Exception as e:
+            st.error(f"Unable to fetch record: {e}")
+            return {}
 
     def update_hod_status(self, table, record_id, new_status, current_status, require_admin_unknown=False):
         try:
-            row = get_one(table, {"department": self.current_department, "id": record_id}, "id,hod_approval,admin_approval")
-            if not row: return False
-            if current_status == "UN KNOWN" and not (row.get("hod_approval") == "UN KNOWN" and row.get("admin_approval") == "UN KNOWN"): return False
-            if current_status != "UN KNOWN" and row.get("hod_approval") != current_status: return False
-            if require_admin_unknown and row.get("admin_approval") != "UN KNOWN": return False
-            update_rows(table, {"hod_approval": new_status}, {"department": self.current_department, "id": record_id})
-            return True
-        except Exception as e: st.error(f"Update Error: {e}"); return False
+            success = update_hod_record(table, self.current_department, record_id, new_status, current_status, require_admin_unknown)
+            if success: clear_approval_cache()
+            return success
+        except Exception as e:
+            st.error(f"Update Error: {e}")
+            return False
 
     def render_record_card(self, table, record_id, current_status, allow_deny=True):
         record = self.get_record(table, record_id)
@@ -622,39 +610,34 @@ class settings:
         except Exception as e: st.error(f"Faculty Profile Error: {e}")
 
     def get_admin_summary(self, department_name, category, mode):
-        label = {"hod_denied": "HoD Denied Count", "hod_approved": "HoD Approved Count", "admin_approved": "Admin Approved Count", "admin_denied": "Admin Denied Count"}.get(mode, "Count"); rows = []
-        for activity in categories.get(category, []):
-            table = self.resolve_table(activity); count = 0
-            if table:
-                try:
-                    data = get_rows(table, {"department": department_name}, "hod_approval,admin_approval")
-                    if mode == "hod_denied": count = sum(1 for r in data if r.get("hod_approval") == "DENIED" and r.get("admin_approval") == "UN KNOWN")
-                    elif mode == "hod_approved": count = sum(1 for r in data if r.get("hod_approval") == "APPROVED" and r.get("admin_approval") in {"UN KNOWN", "DENIED"})
-                    elif mode == "admin_approved": count = sum(1 for r in data if r.get("admin_approval") == "APPROVED")
-                    elif mode == "admin_denied": count = sum(1 for r in data if r.get("admin_approval") == "DENIED")
-                except: count = 0
-            rows.append({"Tables": activity, label: count})
+        modes = {"hod_denied": "admin_hod_denied", "hod_approved": "admin_hod_approved", "admin_approved": "admin_approved", "admin_denied": "admin_denied"}
+        label = {"hod_denied": "HoD Denied Count", "hod_approved": "HoD Approved Count", "admin_approved": "Admin Approved Count", "admin_denied": "Admin Denied Count"}.get(mode, "Count")
+        query_mode = modes.get(mode)
+        rows = [{"Tables": activity, label: count_records(table, department_name, query_mode) if table and query_mode else 0} for activity in categories.get(category, []) for table in [self.resolve_table(activity)]]
         return pd.DataFrame(rows)
 
     def get_admin_records(self, department_name, table, mode):
         try:
-            rows = get_rows(table, {"department": department_name}, "id,faculty_id,faculty_name,hod_approval,admin_approval", order_by="id", descending=True)
-            if mode == "hod_denied": rows = [r for r in rows if r.get("hod_approval") == "DENIED" and r.get("admin_approval") == "UN KNOWN"]
-            elif mode == "hod_approved": rows = [r for r in rows if r.get("hod_approval") == "APPROVED" and r.get("admin_approval") in {"UN KNOWN", "DENIED"}]
-            elif mode == "admin_approved": rows = [r for r in rows if r.get("admin_approval") == "APPROVED"]
-            elif mode == "admin_denied": rows = [r for r in rows if r.get("admin_approval") == "DENIED"]
-            else: return pd.DataFrame()
-            return pd.DataFrame([{"record_id": r.get("id"), "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
-        except Exception as e: st.error(f"Unable to fetch records: {e}"); return pd.DataFrame()
+            modes = {"hod_denied": "admin_hod_denied", "hod_approved": "admin_hod_approved", "admin_approved": "admin_approved", "admin_denied": "admin_denied"}
+            query_mode = modes.get(mode)
+            if not query_mode: return pd.DataFrame()
+            rows = fetch_records(table, department_name, query_mode)
+            return pd.DataFrame([{"record_id": r["id"], "faculty_id": r.get("faculty_id"), "faculty_name": r.get("faculty_name")} for r in rows])
+        except Exception as e:
+            st.error(f"Unable to fetch records: {e}")
+            return pd.DataFrame()
 
     def get_admin_record(self, department_name, table, record_id):
         return self.get_record(table, record_id, department_name)
 
     def update_admin_status(self, department_name, table, record_id, status):
         try:
-            if not get_one(table, {"department": department_name, "id": record_id}, "id"): return False
-            update_rows(table, {"admin_approval": status}, {"department": department_name, "id": record_id}); return True
-        except Exception as e: st.error(f"Admin Update Error: {e}"); return False
+            success = update_admin_record(table, department_name, record_id, status)
+            if success: clear_approval_cache()
+            return success
+        except Exception as e:
+            st.error(f"Admin Update Error: {e}")
+            return False
 
     def render_admin_record(self, department_name, table, record_id, key_prefix):
         record = self.get_admin_record(department_name, table, record_id)
