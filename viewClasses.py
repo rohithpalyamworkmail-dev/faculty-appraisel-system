@@ -27,6 +27,14 @@ def _cached_faculty_image(department_name, faculty_id):
     row = get_one("faculty_images", {"department": department_name, "faculty_id": str(faculty_id)}, "faculty_image")
     return decode_bytea(row.get("faculty_image")) if row and row.get("faculty_image") else None
 
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_hod_feedback(department_name, faculty_id):
+    return get_one("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason")
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_hod_feedback_rows(department_name, faculty_id):
+    return pd.DataFrame(get_rows("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason"))
+
 
 def _frame(table, department_name, columns="*", filters=None, order_by=None, descending=False):
     final = {"department": department_name, **(filters or {})}
@@ -541,6 +549,8 @@ class settings:
             if existing: update_rows("hod_feedbacks", data, {"department": self.current_department, "id": existing["id"]})
             else: insert_row("hod_feedbacks", {"department": self.current_department, "faculty_id": str(faculty_id), **data})
             _cached_frame.clear()
+            _cached_hod_feedback.clear()
+            _cached_hod_feedback_rows.clear()
             return True
         except Exception as e: st.error(f"Feedback Error: {e}"); return False
 
@@ -573,7 +583,7 @@ class settings:
             else: st.info(f"No Faculty Image Available - {faculty_name} ({faculty_id})")
             st.subheader(f"{faculty_name} - {faculty_id}", divider=True, text_alignment="center")
             self._render_profile_sections(department_name, faculty_id)
-            st.subheader("HoD Feedback", divider=True); existing = get_one("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason")
+            st.subheader("HoD Feedback", divider=True); existing = _cached_hod_feedback(department_name, str(faculty_id))
             score = st.number_input("Give Score", min_value=0, max_value=100, value=int(existing.get("awarded_credits", 0) or 0) if existing else 0, step=1, key=f"hod_feedback_score_{faculty_id}"); description = st.text_area("Description", value=str(existing.get("reason", "") or "") if existing else "", key=f"hod_feedback_description_{faculty_id}")
             if st.button("Add Feedback", type="primary", width="stretch", key=f"add_hod_feedback_{faculty_id}"):
                 if self.saveHodFeedback(faculty_id, faculty_name, score, description): st.success("HoD Feedback Saved Successfully."); st.rerun()
@@ -597,16 +607,22 @@ class settings:
     def hod_settings(self):
         with self.col2:
             st.subheader("HoD Settings")
-            tab_approvals, tab_denials, tab_approved_to_denial, tab_feedback = st.tabs(["Approvals", "Denials", "Approve To Denial", "Give Feedback"])
-            with tab_approvals: self.render_status_tab("UN KNOWN")
-            with tab_denials: self.render_status_tab("DENIED")
-            with tab_approved_to_denial: self.render_approved_to_denial_tab()
-            with tab_feedback:
+            section = st.radio("HoD Workspace", ["Approvals", "Denials", "Approve To Denial", "Give Feedback"], horizontal=True, key="hod_workspace")
+            if section == "Approvals":
+                self.render_status_tab("UN KNOWN")
+            elif section == "Denials":
+                self.render_status_tab("DENIED")
+            elif section == "Approve To Denial":
+                self.render_approved_to_denial_tab()
+            else:
                 faculty_df = self.getFacultyList()
-                if faculty_df.empty: st.info("No faculty members are available.")
+                if faculty_df.empty:
+                    st.info("No faculty members are available.")
                 else:
-                    options = {f"{row['faculty_name']} - {row['faculty_id']}": (row["faculty_id"], row["faculty_name"]) for _, row in faculty_df.iterrows()}; selected = st.selectbox("Select Faculty", list(options.keys()), key="hod_feedback_faculty")
-                    if selected: self.viewFaculty(self.current_department, *options[selected])
+                    options = {f"{row['faculty_name']} - {row['faculty_id']}": (row["faculty_id"], row["faculty_name"]) for _, row in faculty_df.iterrows()}
+                    selected = st.selectbox("Select Faculty", list(options.keys()), key="hod_feedback_faculty")
+                    if selected:
+                        self.viewFaculty(self.current_department, *options[selected])
 
     def principal_settings(self):
         with self.col2:
@@ -627,7 +643,7 @@ class settings:
             else: st.info(f"No Faculty Image Available - {faculty_name} ({faculty_id})")
             st.subheader(f"{faculty_name} - {faculty_id}", divider=True, text_alignment="center")
             self._render_profile_sections(department_name, faculty_id)
-            st.subheader("HoD Feedback", divider=True); feedback = pd.DataFrame(get_rows("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason"))
+            st.subheader("HoD Feedback", divider=True); feedback = _cached_hod_feedback_rows(department_name, str(faculty_id))
             if feedback.empty: st.info("No HoD Feedback Present.")
             else: _display(feedback.rename(columns={"awarded_credits": "HoD Score", "reason": "Reason"}))
             if st.button("Download Faculty Profile PDF", width="stretch", key=f"principal_download_{department_name}_{faculty_id}"): self.downloadFacultyPdf(department_name, faculty_id, faculty_name)
@@ -706,14 +722,28 @@ class settings:
 
     def admin_settings(self):
         with self.col2:
-            if st.session_state.get("settings_is_admin") != "Yes": st.error("Admin privileges are required."); return
-            st.subheader("Admin Settings"); selected_department = st.pills("Select Department", global_fields.department, selection_mode="single", key="admin_department", wrap=True)
-            if not selected_department: return
-            tab_approve, tab_deny, tab_view = st.tabs(["Approve", "Deny", "View"])
-            with tab_approve: st.subheader("HoD Denied Records", divider=True); self.render_admin_activity(selected_department, "hod_denied", f"admin_approve_{selected_department}")
-            with tab_deny: st.subheader("HoD Approved Records", divider=True); self.render_admin_activity(selected_department, "hod_approved", f"admin_deny_{selected_department}")
-            with tab_view:
+            if st.session_state.get("settings_is_admin") != "Yes":
+                st.error("Admin privileges are required.")
+                return
+            st.subheader("Admin Settings")
+            selected_department = st.pills("Select Department", global_fields.department, selection_mode="single", key="admin_department", wrap=True)
+            if not selected_department:
+                return
+            workspace = st.radio("Admin Workspace", ["Approve", "Deny", "View"], horizontal=True, key=f"admin_workspace_{selected_department}")
+            if workspace == "Approve":
+                st.subheader("HoD Denied Records", divider=True)
+                self.render_admin_activity(selected_department, "hod_denied", f"admin_approve_{selected_department}")
+            elif workspace == "Deny":
+                st.subheader("HoD Approved Records", divider=True)
+                self.render_admin_activity(selected_department, "hod_approved", f"admin_deny_{selected_department}")
+            else:
                 view_option = st.pills("View", ["Approvals", "Denials", "Faculty Profile"], selection_mode="single", key=f"admin_view_option_{selected_department}", wrap=True)
-                if view_option == "Approvals": st.subheader("Admin Approved Records", divider=True); self.render_admin_activity(selected_department, "admin_approved", f"admin_view_approved_{selected_department}")
-                elif view_option == "Denials": st.subheader("Admin Denied Records", divider=True); self.render_admin_activity(selected_department, "admin_denied", f"admin_view_denied_{selected_department}")
-                elif view_option == "Faculty Profile": st.subheader("Faculty Profile", divider=True); self.admin_faculty_profile(selected_department)
+                if view_option == "Approvals":
+                    st.subheader("Admin Approved Records", divider=True)
+                    self.render_admin_activity(selected_department, "admin_approved", f"admin_view_approved_{selected_department}")
+                elif view_option == "Denials":
+                    st.subheader("Admin Denied Records", divider=True)
+                    self.render_admin_activity(selected_department, "admin_denied", f"admin_view_denied_{selected_department}")
+                elif view_option == "Faculty Profile":
+                    st.subheader("Faculty Profile", divider=True)
+                    self.admin_faculty_profile(selected_department)
