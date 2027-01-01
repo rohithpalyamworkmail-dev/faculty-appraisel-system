@@ -607,7 +607,27 @@ class settings:
     def hod_settings(self):
         with self.col2:
             st.subheader("HoD Settings")
-            section = st.radio("HoD Workspace", ["Approvals", "Denials", "Approve To Denial", "Give Feedback"], horizontal=True, key="hod_workspace")
+
+            department = self.current_department
+            if not department:
+                st.warning("No department is assigned to this HoD.")
+                return
+
+            st.pills(
+                "Your Department",
+                [department],
+                selection_mode="single",
+                default=department,
+                key="hod_department",
+            )
+
+            section = st.radio(
+                "HoD Workspace",
+                ["Approvals", "Denials", "Approve To Denial", "Give Feedback"],
+                horizontal=True,
+                key="hod_workspace",
+            )
+
             if section == "Approvals":
                 self.render_status_tab("UN KNOWN")
             elif section == "Denials":
@@ -618,11 +638,20 @@ class settings:
                 faculty_df = self.getFacultyList()
                 if faculty_df.empty:
                     st.info("No faculty members are available.")
-                else:
-                    options = {f"{row['faculty_name']} - {row['faculty_id']}": (row["faculty_id"], row["faculty_name"]) for _, row in faculty_df.iterrows()}
-                    selected = st.selectbox("Select Faculty", list(options.keys()), key="hod_feedback_faculty")
-                    if selected:
-                        self.viewFaculty(self.current_department, *options[selected])
+                    return
+
+                options = {
+                    f"{row['faculty_name']} - {row['faculty_id']}":
+                    (row["faculty_id"], row["faculty_name"])
+                    for _, row in faculty_df.iterrows()
+                }
+                selected = st.selectbox(
+                    "Select Faculty",
+                    list(options),
+                    key="hod_feedback_faculty",
+                )
+                if selected:
+                    self.viewFaculty(self.current_department, *options[selected])
 
     def principal_settings(self):
         with self.col2:
