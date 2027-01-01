@@ -7,13 +7,31 @@ from global_fields import tables
 from faculty_config import categories
 from streamlit_extras.metric_cards import style_metric_cards
 from database import get_rows, get_one, insert_row, update_rows, decode_bytea
-from approval_queries import count_records, fetch_records, fetch_record, update_hod_record, update_admin_record, clear_approval_cache
+from approval_queries import count_records, count_records_batch, fetch_records, fetch_record, update_hod_record, update_admin_record, clear_approval_cache
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_frame(table, department_name, columns, filters, order_by, descending):
+    return pd.DataFrame(get_rows(table, dict(filters), columns, order_by, descending))
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_faculty_list(department_name):
+    return pd.DataFrame(get_rows("faculty", {"department": department_name}, "faculty_name,faculty_id", order_by="faculty_name"))
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_mentee_roll_numbers(department_name, faculty_id):
+    rows = get_rows("students", {"department": department_name, "student_mentor_id": str(faculty_id)}, "student_roll_number")
+    return tuple(str(row.get("student_roll_number", "")).strip() for row in rows if str(row.get("student_roll_number", "")).strip())
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_faculty_image(department_name, faculty_id):
+    row = get_one("faculty_images", {"department": department_name, "faculty_id": str(faculty_id)}, "faculty_image")
+    return decode_bytea(row.get("faculty_image")) if row and row.get("faculty_image") else None
+
 
 def _frame(table, department_name, columns="*", filters=None, order_by=None, descending=False):
-    final = {"department": department_name}
-    if filters: final.update(filters)
+    final = {"department": department_name, **(filters or {})}
     try:
-        df = pd.DataFrame(get_rows(table, final, columns, order_by, descending))
+        df = _cached_frame(table, department_name, columns, tuple(sorted(final.items())), order_by, descending)
         if not df.empty: df = df.drop(columns=[c for c in ["id", "department"] if c in df.columns], errors="ignore")
         return df
     except Exception as e:
@@ -357,8 +375,10 @@ class settings:
 
     def get_status_summary(self, category, status):
         mode = "hod_pending" if status == "UN KNOWN" else "hod_denied"
-        rows = [{"Tables": activity, f"{status} Count": count_records(table, self.current_department, mode) if (table := self.resolve_table(activity)) else 0} for activity in categories.get(category, [])]
-        return pd.DataFrame(rows)
+        activities = categories.get(category, [])
+        pairs = [(table, self.current_department, mode) for activity in activities if (table := self.resolve_table(activity))]
+        counts = iter(count_records_batch(pairs))
+        return pd.DataFrame([{"Tables": activity, f"{status} Count": next(counts) if self.resolve_table(activity) else 0} for activity in activities])
 
     def get_records_by_status(self, table, status):
         try:
@@ -370,8 +390,10 @@ class settings:
             return pd.DataFrame()
 
     def get_approved_pending_summary(self, category):
-        rows = [{"Tables": activity, "Approved Count": count_records(table, self.current_department, "hod_approved_pending") if (table := self.resolve_table(activity)) else 0} for activity in categories.get(category, [])]
-        return pd.DataFrame(rows)
+        activities = categories.get(category, [])
+        pairs = [(table, self.current_department, "hod_approved_pending") for activity in activities if (table := self.resolve_table(activity))]
+        counts = iter(count_records_batch(pairs))
+        return pd.DataFrame([{"Tables": activity, "Approved Count": next(counts) if self.resolve_table(activity) else 0} for activity in activities])
 
     def get_approved_pending_records(self, table):
         try:
@@ -468,14 +490,13 @@ class settings:
         if selected: self.render_approved_to_denial_record(table, options[selected])
 
     def getFacultyList(self, department_name=None):
-        try: return pd.DataFrame(get_rows("faculty", {"department": department_name or self.current_department}, "faculty_name,faculty_id", order_by="faculty_name"))
+        try: return _cached_faculty_list(department_name or self.current_department)
         except Exception as e: st.error(f"Faculty Fetch Error: {e}"); return pd.DataFrame()
 
     def getMenteeRollNumbers(self, faculty_id, department_name=None):
         dept = department_name or self.current_department
         try:
-            rows = get_rows("students", {"department": dept, "student_mentor_id": str(faculty_id)}, "student_roll_number")
-            return {str(row.get("student_roll_number", "")).strip() for row in rows if str(row.get("student_roll_number", "")).strip()}
+            return set(_cached_mentee_roll_numbers(dept, str(faculty_id)))
         except Exception as e:
             st.error(f"Mentee Fetch Error: {e}")
             return set()
@@ -519,14 +540,29 @@ class settings:
             data = {"faculty_name": faculty_name, "awarded_credits": int(score), "hod_approval": "NOT APPLICABLE", "admin_approval": "UN KNOWN", "reason": description}
             if existing: update_rows("hod_feedbacks", data, {"department": self.current_department, "id": existing["id"]})
             else: insert_row("hod_feedbacks", {"department": self.current_department, "faculty_id": str(faculty_id), **data})
+            _cached_frame.clear()
             return True
         except Exception as e: st.error(f"Feedback Error: {e}"); return False
 
     def _faculty_image(self, department_name, faculty_id):
         try:
-            row = get_one("faculty_images", {"department": department_name, "faculty_id": str(faculty_id)}, "faculty_image")
-            return decode_bytea(row.get("faculty_image")) if row and row.get("faculty_image") else None
+            return _cached_faculty_image(department_name, str(faculty_id))
         except: return None
+
+    def _render_profile_sections(self, department_name, faculty_id):
+        available = [table for table in tables if table != "faculty_images"]
+        selected = st.selectbox("Load Appraisal Section", ["Choose a section"] + available, key=f"profile_section_{department_name}_{faculty_id}")
+        if selected == "Choose a section":
+            st.info("Select an appraisal section to load its records.")
+            return
+        st.subheader(selected.replace("_", " ").title(), divider=True)
+        df = self.getFacultyTableRows(selected, faculty_id, department_name)
+        if df.empty:
+            st.info("No Records Present.")
+            return
+        display_df = self.cleanFacultyDataFrame(df)
+        if display_df.empty: st.info("No Displayable Records Present.")
+        else: _display(display_df)
 
     def viewFaculty(self, department_name, faculty_id, faculty_name):
         try:
@@ -536,13 +572,7 @@ class settings:
                 except: st.warning("Unable to display faculty image.")
             else: st.info(f"No Faculty Image Available - {faculty_name} ({faculty_id})")
             st.subheader(f"{faculty_name} - {faculty_id}", divider=True, text_alignment="center")
-            for table in tables:
-                if table == "faculty_images": continue
-                st.subheader(table.replace("_", " ").title(), divider=True); df = self.getFacultyTableRows(table, faculty_id, department_name)
-                if df.empty: st.info("No Records Present."); continue
-                display_df = self.cleanFacultyDataFrame(df)
-                if display_df.empty: st.info("No Displayable Records Present."); continue
-                _display(display_df)
+            self._render_profile_sections(department_name, faculty_id)
             st.subheader("HoD Feedback", divider=True); existing = get_one("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason")
             score = st.number_input("Give Score", min_value=0, max_value=100, value=int(existing.get("awarded_credits", 0) or 0) if existing else 0, step=1, key=f"hod_feedback_score_{faculty_id}"); description = st.text_area("Description", value=str(existing.get("reason", "") or "") if existing else "", key=f"hod_feedback_description_{faculty_id}")
             if st.button("Add Feedback", type="primary", width="stretch", key=f"add_hod_feedback_{faculty_id}"):
@@ -596,13 +626,7 @@ class settings:
                 except: st.warning("Unable to display faculty image.")
             else: st.info(f"No Faculty Image Available - {faculty_name} ({faculty_id})")
             st.subheader(f"{faculty_name} - {faculty_id}", divider=True, text_alignment="center")
-            for table in tables:
-                if table == "faculty_images": continue
-                st.subheader(table.replace("_", " ").title(), divider=True); df = self.getFacultyTableRows(table, faculty_id, department_name)
-                if df.empty: st.info("No Records Present."); continue
-                display_df = self.cleanFacultyDataFrame(df)
-                if display_df.empty: st.info("No Displayable Records Present."); continue
-                _display(display_df)
+            self._render_profile_sections(department_name, faculty_id)
             st.subheader("HoD Feedback", divider=True); feedback = pd.DataFrame(get_rows("hod_feedbacks", {"department": department_name, "faculty_id": str(faculty_id)}, "awarded_credits,reason"))
             if feedback.empty: st.info("No HoD Feedback Present.")
             else: _display(feedback.rename(columns={"awarded_credits": "HoD Score", "reason": "Reason"}))
@@ -613,8 +637,10 @@ class settings:
         modes = {"hod_denied": "admin_hod_denied", "hod_approved": "admin_hod_approved", "admin_approved": "admin_approved", "admin_denied": "admin_denied"}
         label = {"hod_denied": "HoD Denied Count", "hod_approved": "HoD Approved Count", "admin_approved": "Admin Approved Count", "admin_denied": "Admin Denied Count"}.get(mode, "Count")
         query_mode = modes.get(mode)
-        rows = [{"Tables": activity, label: count_records(table, department_name, query_mode) if table and query_mode else 0} for activity in categories.get(category, []) for table in [self.resolve_table(activity)]]
-        return pd.DataFrame(rows)
+        activities = categories.get(category, [])
+        pairs = [(table, department_name, query_mode) for activity in activities if (table := self.resolve_table(activity)) and query_mode]
+        counts = iter(count_records_batch(pairs))
+        return pd.DataFrame([{"Tables": activity, label: next(counts) if self.resolve_table(activity) and query_mode else 0} for activity in activities])
 
     def get_admin_records(self, department_name, table, mode):
         try:
